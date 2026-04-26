@@ -225,19 +225,21 @@ The `display.busy_input_mode` config key controls what happens when you press En
 |------|----------|
 | `"interrupt"` (default) | Your message interrupts the current operation and is processed immediately |
 | `"queue"` | Your message is silently queued and sent as the next turn after the agent finishes |
+| `"steer"` | Plain text is injected into the current run after the next tool call, without interrupting; media/image payloads fall back to queue mode |
 
 ```yaml
 # ~/.hermes/config.yaml
 display:
-  busy_input_mode: "queue"   # or "interrupt" (default)
+  busy_input_mode: "steer"   # "interrupt" (default), "queue", or "steer"
 ```
 
-Queue mode is useful when you want to prepare follow-up messages without accidentally canceling in-flight work. Unknown values fall back to `"interrupt"`.
+Queue mode is useful when you want to prepare follow-up messages without accidentally canceling in-flight work. Steer mode is useful when you want ordinary follow-up text to course-correct an in-flight agent instead of becoming a new turn. Unknown values fall back to `"interrupt"`.
 
 You can also change it inside the CLI:
 
 ```text
 /busy queue
+/busy steer
 /busy interrupt
 /busy status
 ```

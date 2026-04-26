@@ -1,6 +1,7 @@
 import asyncio
 import shutil
 import subprocess
+import time
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -92,6 +93,115 @@ def test_load_busy_input_mode_prefers_env_then_config_then_default(tmp_path, mon
 
     monkeypatch.setenv("HERMES_GATEWAY_BUSY_INPUT_MODE", "interrupt")
     assert gateway_run.GatewayRunner._load_busy_input_mode() == "interrupt"
+
+    monkeypatch.setenv("HERMES_GATEWAY_BUSY_INPUT_MODE", "steer")
+    assert gateway_run.GatewayRunner._load_busy_input_mode() == "steer"
+
+
+@pytest.mark.asyncio
+async def test_busy_steer_mode_injects_follow_up_without_pending_or_interrupt():
+    runner, adapter = make_restart_runner()
+    runner._busy_input_mode = "steer"
+
+    event = MessageEvent(
+        text="also check the auth logs",
+        message_type=MessageType.TEXT,
+        source=make_restart_source(),
+        message_id="m-steer",
+    )
+    session_key = build_session_key(event.source)
+    running_agent = MagicMock()
+    running_agent.steer.return_value = True
+    runner._running_agents[session_key] = running_agent
+
+    handled = await runner._handle_active_session_busy_message(event, session_key)
+
+    assert handled is True
+    running_agent.steer.assert_called_once_with("also check the auth logs")
+    running_agent.interrupt.assert_not_called()
+    assert session_key not in adapter._pending_messages
+    assert any("Steering current task" in message for message in adapter.sent)
+
+
+@pytest.mark.asyncio
+async def test_priority_busy_steer_mode_steers_plain_text_without_interrupt():
+    runner, adapter = make_restart_runner()
+    runner._busy_input_mode = "steer"
+
+    event = MessageEvent(
+        text="narrow the search to Discord",
+        message_type=MessageType.TEXT,
+        source=make_restart_source(),
+        message_id="m-priority-steer",
+    )
+    session_key = build_session_key(event.source)
+    running_agent = MagicMock()
+    running_agent.steer.return_value = True
+    runner._running_agents[session_key] = running_agent
+
+    response = await runner._handle_message(event)
+
+    assert response is None
+    running_agent.steer.assert_called_once_with("narrow the search to Discord")
+    running_agent.interrupt.assert_not_called()
+    assert session_key not in adapter._pending_messages
+
+
+@pytest.mark.asyncio
+async def test_priority_busy_steer_mode_steers_telegram_grace_follow_up():
+    runner, adapter = make_restart_runner()
+    runner._busy_input_mode = "steer"
+
+    event = MessageEvent(
+        text="include the Telegram logs too",
+        message_type=MessageType.TEXT,
+        source=make_restart_source(),
+        message_id="m-priority-telegram-grace",
+    )
+    session_key = build_session_key(event.source)
+    running_agent = MagicMock()
+    running_agent.steer.return_value = True
+    running_agent.get_activity_summary.return_value = {
+        "seconds_since_activity": 0.1,
+        "last_activity_desc": "api",
+        "api_call_count": 1,
+        "max_iterations": 60,
+    }
+    runner._running_agents[session_key] = running_agent
+    runner._running_agents_ts[session_key] = time.time()
+
+    response = await runner._handle_message(event)
+
+    assert response is None
+    running_agent.steer.assert_called_once_with("include the Telegram logs too")
+    running_agent.interrupt.assert_not_called()
+    assert session_key not in adapter._pending_messages
+
+
+@pytest.mark.asyncio
+async def test_priority_busy_steer_mode_queues_media_instead_of_steering():
+    runner, adapter = make_restart_runner()
+    runner._busy_input_mode = "steer"
+
+    event = MessageEvent(
+        text="check this screenshot",
+        message_type=MessageType.TEXT,
+        source=make_restart_source(),
+        message_id="m-priority-media",
+        media_urls=["/tmp/screenshot.png"],
+        media_types=["image/png"],
+    )
+    session_key = build_session_key(event.source)
+    running_agent = MagicMock()
+    running_agent.steer.return_value = True
+    runner._running_agents[session_key] = running_agent
+
+    response = await runner._handle_message(event)
+
+    assert response is None
+    running_agent.steer.assert_not_called()
+    running_agent.interrupt.assert_not_called()
+    assert adapter._pending_messages[session_key].media_urls == ["/tmp/screenshot.png"]
 
 
 def test_load_restart_drain_timeout_prefers_env_then_config_then_default(

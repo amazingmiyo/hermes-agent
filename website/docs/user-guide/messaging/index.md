@@ -219,13 +219,19 @@ Send any message while the agent is working to interrupt it. Key behaviors:
 - **Multiple messages are combined** — messages sent during interruption are joined into one prompt
 - **`/stop` command** — interrupts without queuing a follow-up message
 
-### Queue vs interrupt (busy-input mode)
+### Busy input mode
 
-By default, messaging a busy agent interrupts it. To switch the whole install so follow-ups queue behind the current task instead, set:
+By default, messaging a busy agent interrupts it. Configure `display.busy_input_mode` to choose the install-wide behavior:
+
+| Mode | Behavior |
+|------|----------|
+| `interrupt` | Stop the current task and handle the new message immediately. |
+| `queue` | Save the message for the next turn after the current task finishes. |
+| `steer` | Inject plain-text follow-ups into the in-flight task after the next tool call; media/files queue for the next turn. |
 
 ```yaml
 display:
-  busy_input_mode: queue   # default: interrupt
+  busy_input_mode: steer   # interrupt (default), queue, or steer
 ```
 
 The first time you message a busy agent on any platform, Hermes appends a one-line reminder to the busy-ack explaining the knob (`"💡 First-time tip — …"`). The reminder fires once per install — a flag under `onboarding.seen.busy_input_prompt` latches it. Delete that key to see the tip again.

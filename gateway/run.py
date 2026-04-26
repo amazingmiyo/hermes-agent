@@ -1433,7 +1433,7 @@ class GatewayRunner:
                     mode = str(cfg.get("display", {}).get("busy_input_mode", "") or "").strip().lower()
             except Exception:
                 pass
-        return "queue" if mode == "queue" else "interrupt"
+        return mode if mode in {"queue", "steer", "interrupt"} else "interrupt"
 
     @staticmethod
     def _load_restart_drain_timeout() -> float:
@@ -1544,6 +1544,39 @@ class GatewayRunner:
             return
         merge_pending_message_event(adapter._pending_messages, session_key, event)
 
+    @staticmethod
+    def _busy_event_can_steer(event: MessageEvent) -> bool:
+        """Return True when a busy follow-up is plain text safe to steer."""
+        return (
+            event.message_type == MessageType.TEXT
+            and bool((event.text or "").strip())
+            and not getattr(event, "media_urls", None)
+            and not getattr(event, "media_types", None)
+        )
+
+    def _try_steer_busy_event(
+        self,
+        event: MessageEvent,
+        session_key: str,
+        running_agent: Any | None = None,
+    ) -> bool:
+        """Attempt to steer an in-flight agent with a plain-text busy follow-up."""
+        if not self._busy_event_can_steer(event):
+            return False
+        if running_agent is None:
+            running_agent = self._running_agents.get(session_key)
+        if (
+            not running_agent
+            or running_agent is _AGENT_PENDING_SENTINEL
+            or not hasattr(running_agent, "steer")
+        ):
+            return False
+        try:
+            return bool(running_agent.steer(event.text))
+        except Exception as exc:
+            logger.warning("Steer-mode busy input failed for session %s: %s", session_key[:20], exc)
+            return False
+
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # --- Draining case (gateway restarting/stopping) ---
         if self._draining:
@@ -1571,22 +1604,29 @@ class GatewayRunner:
         if not adapter:
             return False  # let default path handle it
 
-        # Store the message so it's processed as the next turn after the
-        # current run finishes (or is interrupted).
-        from gateway.platforms.base import merge_pending_message_event
-        merge_pending_message_event(adapter._pending_messages, session_key, event)
-
-        is_queue_mode = self._busy_input_mode == "queue"
-
-        # If not in queue mode, interrupt the running agent immediately.
-        # This aborts in-flight tool calls and causes the agent loop to exit
-        # at the next check point.
+        mode = self._busy_input_mode if self._busy_input_mode in {"queue", "steer", "interrupt"} else "interrupt"
+        is_queue_mode = mode == "queue"
+        is_steer_mode = mode == "steer"
         running_agent = self._running_agents.get(session_key)
-        if not is_queue_mode and running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
-            try:
-                running_agent.interrupt(event.text)
-            except Exception:
-                pass  # don't let interrupt failure block the ack
+        steer_accepted = False
+
+        if is_steer_mode:
+            steer_accepted = self._try_steer_busy_event(event, session_key, running_agent)
+
+        if not steer_accepted:
+            # Store the message so it's processed as the next turn after the
+            # current run finishes (or is interrupted). In steer mode this is
+            # only the fallback path for media/empty text/agents without steer().
+            merge_pending_message_event(adapter._pending_messages, session_key, event)
+
+            # If not in queue/steer mode, interrupt the running agent immediately.
+            # This aborts in-flight tool calls and causes the agent loop to exit
+            # at the next check point.
+            if not is_queue_mode and not is_steer_mode and running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
+                try:
+                    running_agent.interrupt(event.text)
+                except Exception:
+                    pass  # don't let interrupt failure block the ack
 
         # Debounce: only send an acknowledgment once every 30 seconds per session
         # to avoid spamming the user when they send multiple messages quickly
@@ -1619,7 +1659,12 @@ class GatewayRunner:
                 pass
 
         status_detail = f" ({', '.join(status_parts)})" if status_parts else ""
-        if is_queue_mode:
+        if steer_accepted:
+            message = (
+                f"⏩ Steering current task{status_detail}. "
+                f"The agent will see your message after the next tool call."
+            )
+        elif is_queue_mode or is_steer_mode:
             message = (
                 f"⏳ Queued for the next turn{status_detail}. "
                 f"I'll respond once the current task finishes."
@@ -1643,10 +1688,8 @@ class GatewayRunner:
             )
             _user_cfg = _load_gateway_config()
             if not is_seen(_user_cfg, BUSY_INPUT_FLAG):
-                message = (
-                    f"{message}\n\n"
-                    f"{busy_input_hint_gateway('queue' if is_queue_mode else 'interrupt')}"
-                )
+                hint_mode = "steer" if steer_accepted else ("queue" if (is_queue_mode or is_steer_mode) else "interrupt")
+                message = f"{message}\n\n{busy_input_hint_gateway(hint_mode)}"
                 mark_seen(_hermes_home / "config.yaml", BUSY_INPUT_FLAG)
         except Exception as _onb_err:
             logger.debug("Failed to apply busy-input onboarding hint: %s", _onb_err)
@@ -3562,6 +3605,13 @@ class GatewayRunner:
                 and _started_at
                 and (time.time() - _started_at) <= _telegram_followup_grace
             ):
+                if self._busy_input_mode == "steer" and self._try_steer_busy_event(event, _quick_key):
+                    logger.debug(
+                        "Telegram follow-up arrived %.2fs after run start for %s — steering",
+                        time.time() - _started_at,
+                        _quick_key,
+                    )
+                    return None
                 logger.debug(
                     "Telegram follow-up arrived %.2fs after run start for %s — queueing without interrupt",
                     time.time() - _started_at,
@@ -3604,8 +3654,16 @@ class GatewayRunner:
                     if self._queue_during_drain_enabled()
                     else f"⏳ Gateway is {self._status_action_gerund()} and is not accepting another turn right now."
                 )
-            if self._busy_input_mode == "queue":
+            mode = self._busy_input_mode if self._busy_input_mode in {"queue", "steer", "interrupt"} else "interrupt"
+            if mode == "queue":
                 logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
+                self._queue_or_replace_pending_event(_quick_key, event)
+                return None
+            if mode == "steer":
+                if self._try_steer_busy_event(event, _quick_key, running_agent):
+                    logger.debug("PRIORITY steer follow-up for session %s", _quick_key)
+                    return None
+                logger.debug("PRIORITY steer fallback queue for session %s", _quick_key)
                 self._queue_or_replace_pending_event(_quick_key, event)
                 return None
             logger.debug("PRIORITY interrupt for session %s", _quick_key)

@@ -52,6 +52,7 @@ def make_restart_runner(
     runner._exit_code = None
     runner._running_agents = {}
     runner._running_agents_ts = {}
+    runner._busy_ack_ts = {}
     runner._pending_messages = {}
     runner._pending_approvals = {}
     runner._pending_model_notes = {}
@@ -72,9 +73,14 @@ def make_restart_runner(
     runner._queue_or_replace_pending_event = GatewayRunner._queue_or_replace_pending_event.__get__(
         runner, GatewayRunner
     )
+    runner._busy_event_can_steer = GatewayRunner._busy_event_can_steer
+    runner._try_steer_busy_event = GatewayRunner._try_steer_busy_event.__get__(
+        runner, GatewayRunner
+    )
     runner._session_key_for_source = GatewayRunner._session_key_for_source.__get__(
         runner, GatewayRunner
     )
+    runner._handle_message = GatewayRunner._handle_message.__get__(runner, GatewayRunner)
     runner._handle_active_session_busy_message = (
         GatewayRunner._handle_active_session_busy_message.__get__(runner, GatewayRunner)
     )

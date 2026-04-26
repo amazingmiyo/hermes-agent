@@ -1848,9 +1848,10 @@ class HermesCLI:
         self.bell_on_complete = CLI_CONFIG["display"].get("bell_on_complete", False)
         # show_reasoning: display model thinking/reasoning before the response
         self.show_reasoning = CLI_CONFIG["display"].get("show_reasoning", False)
-        # busy_input_mode: "interrupt" (Enter interrupts current run) or "queue" (Enter queues for next turn)
-        _bim = CLI_CONFIG["display"].get("busy_input_mode", "interrupt")
-        self.busy_input_mode = "queue" if str(_bim).strip().lower() == "queue" else "interrupt"
+        # busy_input_mode: "interrupt" (Enter interrupts current run), "queue" (Enter queues for next turn),
+        # or "steer" (Enter injects text after the next tool call without interrupting).
+        _bim = str(CLI_CONFIG["display"].get("busy_input_mode", "interrupt")).strip().lower()
+        self.busy_input_mode = _bim if _bim in {"interrupt", "queue", "steer"} else "interrupt"
 
         self.verbose = verbose if verbose is not None else (self.tool_progress_mode == "verbose")
         
@@ -5461,6 +5462,55 @@ class HermesCLI:
         except Exception:
             return False
 
+    def _route_busy_input_payload(self, payload, text: str, images: list) -> bool:
+        """Route non-command input submitted while the CLI agent is running.
+
+        Returns True when the input was consumed by busy-mode handling.
+        """
+        if not getattr(self, "_agent_running", False):
+            return False
+
+        mode = getattr(self, "busy_input_mode", "interrupt")
+        preview = text if text else f"[{len(images)} image{'s' if len(images) != 1 else ''} attached]"
+
+        if mode == "queue":
+            self._pending_input.put(payload)
+            _cprint(f"  Queued for the next turn: {preview[:80]}{'...' if len(preview) > 80 else ''}")
+            return True
+
+        if mode == "steer":
+            # Steer can only carry text. Keep image/media payloads intact by
+            # queuing them for the next turn rather than dropping attachments.
+            if images or not text:
+                self._pending_input.put(payload)
+                _cprint(f"  Queued for the next turn: {preview[:80]}{'...' if len(preview) > 80 else ''}")
+                return True
+            agent = getattr(self, "agent", None)
+            if agent is not None and hasattr(agent, "steer"):
+                try:
+                    accepted = agent.steer(text)
+                except Exception as exc:
+                    _cprint(f"  Steer failed; queued for the next turn: {exc}")
+                    self._pending_input.put(payload)
+                    return True
+                if accepted:
+                    _cprint(f"  ⏩ Steering current task — arrives after the next tool call: {preview[:80]}{'...' if len(preview) > 80 else ''}")
+                    return True
+            self._pending_input.put(payload)
+            _cprint(f"  No steerable agent yet; queued for the next turn: {preview[:80]}{'...' if len(preview) > 80 else ''}")
+            return True
+
+        self._interrupt_queue.put(payload)
+        # Debug: log to file when message enters interrupt queue
+        try:
+            _dbg = _hermes_home / "interrupt_debug.log"
+            with open(_dbg, "a") as _f:
+                _f.write(f"{time.strftime('%H:%M:%S')} ENTER: queued interrupt msg={str(payload)[:60]!r}, "
+                         f"agent_running={self._agent_running}\n")
+        except Exception:
+            pass
+        return True
+
     def _output_console(self):
         """Use prompt_toolkit-safe Rich rendering once the TUI is live."""
         if getattr(self, "_app", None):
@@ -6798,24 +6848,36 @@ class HermesCLI:
             /busy               Show current busy input mode
             /busy status        Show current busy input mode
             /busy queue         Queue input for the next turn instead of interrupting
+            /busy steer         Steer the current run with plain text; queue media
             /busy interrupt     Interrupt the current run on Enter (default)
         """
         parts = cmd.strip().split(maxsplit=1)
+        usage = "Usage: /busy [queue|steer|interrupt|status]"
+        behaviors = {
+            "queue": "queues for next turn",
+            "steer": "steers current run with text; queues media",
+            "interrupt": "interrupts current run",
+        }
         if len(parts) < 2 or parts[1].strip().lower() == "status":
             _cprint(f"  {_ACCENT}Busy input mode: {self.busy_input_mode}{_RST}")
-            _cprint(f"  {_DIM}Enter while busy: {'queues for next turn' if self.busy_input_mode == 'queue' else 'interrupts current run'}{_RST}")
-            _cprint(f"  {_DIM}Usage: /busy [queue|interrupt|status]{_RST}")
+            _cprint(f"  {_DIM}Enter while busy: {behaviors.get(self.busy_input_mode, behaviors['interrupt'])}{_RST}")
+            _cprint(f"  {_DIM}{usage}{_RST}")
             return
 
         arg = parts[1].strip().lower()
-        if arg not in {"queue", "interrupt"}:
+        if arg not in {"queue", "steer", "interrupt"}:
             _cprint(f"  {_DIM}(._.) Unknown argument: {arg}{_RST}")
-            _cprint(f"  {_DIM}Usage: /busy [queue|interrupt|status]{_RST}")
+            _cprint(f"  {_DIM}{usage}{_RST}")
             return
 
         self.busy_input_mode = arg
         if save_config_value("display.busy_input_mode", arg):
-            behavior = "Enter will queue follow-up input while Hermes is busy." if arg == "queue" else "Enter will interrupt the current run while Hermes is busy."
+            if arg == "queue":
+                behavior = "Enter will queue follow-up input while Hermes is busy."
+            elif arg == "steer":
+                behavior = "Enter will steer the current run with plain text while Hermes is busy; media queues for next turn."
+            else:
+                behavior = "Enter will interrupt the current run while Hermes is busy."
             _cprint(f"  {_ACCENT}✓ Busy input mode set to '{arg}' (saved to config){_RST}")
             _cprint(f"  {_DIM}{behavior}{_RST}")
         else:
@@ -9192,21 +9254,7 @@ class HermesCLI:
                 # Bundle text + images as a tuple when images are present
                 payload = (text, images) if images else text
                 if self._agent_running and not (text and _looks_like_slash_command(text)):
-                    if self.busy_input_mode == "queue":
-                        # Queue for the next turn instead of interrupting
-                        self._pending_input.put(payload)
-                        preview = text if text else f"[{len(images)} image{'s' if len(images) != 1 else ''} attached]"
-                        _cprint(f"  Queued for the next turn: {preview[:80]}{'...' if len(preview) > 80 else ''}")
-                    else:
-                        self._interrupt_queue.put(payload)
-                        # Debug: log to file when message enters interrupt queue
-                        try:
-                            _dbg = _hermes_home / "interrupt_debug.log"
-                            with open(_dbg, "a") as _f:
-                                _f.write(f"{time.strftime('%H:%M:%S')} ENTER: queued interrupt msg={str(payload)[:60]!r}, "
-                                         f"agent_running={self._agent_running}\n")
-                        except Exception:
-                            pass
+                    self._route_busy_input_payload(payload, text, images)
                     # First-touch onboarding: on the very first busy-while-running
                     # event for this install, print a one-line tip explaining the
                     # /busy knob.  Flag persists to config.yaml and never fires

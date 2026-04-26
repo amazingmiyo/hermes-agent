@@ -40,13 +40,20 @@ def busy_input_hint_gateway(mode: str) -> str:
     if mode == "queue":
         return (
             "💡 First-time tip — I queued your message instead of interrupting. "
-            "Send `/busy interrupt` to make new messages stop the current task "
-            "immediately, or `/busy status` to check. This notice won't appear again."
+            "Send `/busy interrupt` to make new messages stop the current task immediately, "
+            "or `/busy steer` to steer text into the current task. This notice won't appear again."
+        )
+    if mode == "steer":
+        return (
+            "💡 First-time tip — I steered your text into the current task instead of interrupting. "
+            "Send `/busy queue` to wait for the next turn, or `/busy interrupt` to stop the current task. "
+            "This notice won't appear again."
         )
     return (
         "💡 First-time tip — I just interrupted my current task to answer you. "
-        "Send `/busy queue` to queue follow-ups for after the current task instead, "
-        "or `/busy status` to check. This notice won't appear again."
+        "Send `/busy queue` to queue follow-ups for after the current task, "
+        "or `/busy steer` to steer plain-text follow-ups into the current task. "
+        "This notice won't appear again."
     )
 
 
@@ -55,12 +62,18 @@ def busy_input_hint_cli(mode: str) -> str:
     if mode == "queue":
         return (
             "(tip) Your message was queued for the next turn. "
-            "Use /busy interrupt to make Enter stop the current run instead. "
+            "Use /busy steer to steer text into the current run, or /busy interrupt to stop it. "
+            "This tip only shows once."
+        )
+    if mode == "steer":
+        return (
+            "(tip) Your message steered the current run. "
+            "Use /busy queue to wait for the next turn, or /busy interrupt to stop the run instead. "
             "This tip only shows once."
         )
     return (
         "(tip) Your message interrupted the current run. "
-        "Use /busy queue to queue messages for the next turn instead. "
+        "Use /busy queue to queue messages for the next turn, or /busy steer to steer text instead. "
         "This tip only shows once."
     )
 
